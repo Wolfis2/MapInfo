@@ -1,4 +1,4 @@
-﻿using ImGuiNET;
+﻿using Hexa.NET.ImGui;
 using DieselExileTools.Common;
 using SColor = System.Drawing.Color;
 using SVector2 = System.Numerics.Vector2;
@@ -46,7 +46,7 @@ public static partial class DXT {
             ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0.0f);
             ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 0.0f);
             ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new SVector2(0, 0));
-            ImGui.PushStyleVar(ImGuiStyleVar.ItemInnerSpacing, 0.0f);
+            ImGui.PushStyleVar(ImGuiStyleVar.ItemInnerSpacing, new SVector2(0, 0));
 
             ImGui.PushStyleColor(ImGuiCol.ScrollbarBg, options.ScrollbarColor.ToImGui() );
             ImGui.PushStyleColor(ImGuiCol.ScrollbarGrab, options.ScrollbarGripColor.ToImGui() );
@@ -123,6 +123,7 @@ public static partial class DXT {
             // Begin window
             bool opened = ImGui.Begin($"##{uniqueID}Window", flags);
             if (!opened) {
+                ImGui.End();
                 PopStrippedStyles();
                 return new DrawResult { DrawContent = false, IsClosed = true };
             }

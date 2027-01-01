@@ -1,4 +1,4 @@
-﻿using ImGuiNET;
+﻿using Hexa.NET.ImGui;
 using DieselExileTools.Common;
 using DieselExileTools.Common.Structs;
 using SColor = System.Drawing.Color;
@@ -84,9 +84,10 @@ public static partial class DXT {
                 drawList.AddRectFilled(checkboxGlowRect.TopLeft, checkboxGlowRect.BottomRight, options.HoveredColor.ToImGui());
                 if (options.Tooltip != null) Tooltip.Draw(options.Tooltip);
             }
-            if (ImGui.IsItemClicked(ImGuiMouseButton.Left)) { value = !value; }
+            bool clicked = ImGui.IsItemClicked(ImGuiMouseButton.Left);
+            if (clicked) { value = !value; }
 
-            return value;
+            return clicked;
         }
     }
 

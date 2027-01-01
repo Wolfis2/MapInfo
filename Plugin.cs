@@ -7,7 +7,8 @@ using ExileCore2.PoEMemory.MemoryObjects;
 using ExileCore2.Shared.Cache;
 using ExileCore2.Shared.Enums;
 using ExileCore2.Shared.Helpers;
-using ImGuiNET;
+using ExileCore2.Shared.Interfaces;
+using Hexa.NET.ImGui;
 using System.Text.RegularExpressions;
 using System.Threading.Channels;
 using Vortice.Direct3D11;
@@ -22,7 +23,8 @@ namespace MapInfo;
 
 public class Plugin : BaseSettingsPlugin<Settings> {
     private readonly TimeCache<List<MapData>> _inventory_MapData;
-    private readonly TimeCache<List<MapData>> _stashTab_MapData;
+    private TimeCache<List<MapData>> _stashTab_MapData;
+    private (long Panel, int Tab, long Inventory, int? Page)? _stashContext;
     private readonly TimeCache<List<MapData>> _otherShop_MapData;
     private readonly TimeCache<List<MapData>> _myShop_MapData;
     private bool IsStashVisible {
@@ -58,33 +60,16 @@ public class Plugin : BaseSettingsPlugin<Settings> {
 
         return inventoryItems;
     }
-    private List<MapData> GetStashItems() {
+    private List<MapData> GetStashItems(Inventory visibleStash) {
         var stashItems = new List<MapData>();
 
-        if (!IsStashVisible) return stashItems;
-        var ingameUi = GameController?.Game?.IngameState?.IngameUi;
-        if (ingameUi == null) return stashItems;
-
-        var visibleStash = default(Inventory);
-        try {
-            if (ingameUi.StashElement?.IsVisible == true) {
-                visibleStash = ingameUi.StashElement.VisibleStash;
-            }
-            else if (ingameUi.GuildStashElement?.IsVisible == true) {
-                visibleStash = ingameUi.GuildStashElement.VisibleStash;
-            }
-        }
-        catch {
-            return stashItems;
-        }
-        if (visibleStash == null) return stashItems;
-
-
-        foreach (var item in visibleStash.VisibleInventoryItems) {
-            if (item?.Item == null || item.Address == 0) continue;
-
+        var items = visibleStash.VisibleInventoryItems;
+        if (items == null) return stashItems;
+        foreach (var item in items) {
+            if (item is not { Address: not 0 }) continue;
             var itemEntity = item.Item;
-            if (itemEntity == null || !itemEntity.HasComponent<Map>() || !itemEntity.HasComponent<Mods>()) continue;
+            if (itemEntity is not { Address: not 0, IsValid: true } ||
+                !itemEntity.HasComponent<Map>() || !itemEntity.HasComponent<Mods>()) continue;
 
             var mapData = new MapData(itemEntity, item.GetClientRect());
 
@@ -133,17 +118,31 @@ public class Plugin : BaseSettingsPlugin<Settings> {
 
         return items;
     }
-    private bool IntersectsTooltip(EC2_RectangleF mapRect) {
-        var hover = GameController?.IngameState?.UIHover;
-        if (hover == null || hover.Address == 0) return false;
-        if (hover.Tooltip == null) return false;
-        if (hover.Tooltip.GetClientRectCache.Intersects(mapRect)) return true;
+    private ExileCore2.PoEMemory.Element? _tooltipShownWhileAltHeld;
+    private EC2_RectangleF? GetVisibleTooltipRect() {
+        var state = GameController?.IngameState;
+        if (state == null) return null;
 
-        return false;
+        bool altHeld = ExileCore2.Input.IsKeyDown(System.Windows.Forms.Keys.Menu);
+        // The game can keep an advanced tooltip open after the hovered element changes.
+        if (altHeld && _tooltipShownWhileAltHeld is { Address: not 0, IsVisible: true } heldTooltip) {
+            var heldRect = heldTooltip.GetClientRect();
+            if (heldRect.Right > heldRect.Left && heldRect.Bottom > heldRect.Top) return heldRect;
+        }
+
+        foreach (var hover in new[] { state.UIHover, state.UIHoverElement }) {
+            var tooltip = hover?.Tooltip;
+            if (tooltip is not { Address: not 0, IsVisible: true }) continue;
+            var rect = tooltip.GetClientRect();
+            if (rect.Right <= rect.Left || rect.Bottom <= rect.Top) continue;
+            _tooltipShownWhileAltHeld = altHeld ? tooltip : null;
+            return rect;
+        }
+
+        _tooltipShownWhileAltHeld = null;
+        return null;
     }
-    private bool MapFilterMatch(MapData mapData) {
-        var activePresetSettings = Settings.ActivePreset;
-
+    private bool MapFilterMatch(MapData mapData, MapFilterSettings activePresetSettings) {
         var filters = new List<(bool Enabled, int MapValue, int Threshold, float Weight)> {
             (activePresetSettings.ItemRarity, mapData.ItemRarityPCT, activePresetSettings.ItemRarity_Value, activePresetSettings.ItemRarity_Weight),
             (activePresetSettings.PackSize, mapData.PackSizePCT, activePresetSettings.PackSize_Value, activePresetSettings.PackSize_Weight),
@@ -153,8 +152,10 @@ public class Plugin : BaseSettingsPlugin<Settings> {
         };
 
         if(activePresetSettings.Tier && mapData.Tier <= activePresetSettings.Tier_Value) return false;
+        if (activePresetSettings.ModCount && mapData.NumImplicits < activePresetSettings.ModCount_Value) return false;
 
-        if (!filters.Any(f => f.Enabled)) return false;
+        if (!filters.Any(f => f.Enabled))
+            return activePresetSettings.ModCount && !activePresetSettings.Count && !activePresetSettings.Weight;
 
         float totalWeightedScore = 0f;
         int passedCount = 0;
@@ -181,14 +182,19 @@ public class Plugin : BaseSettingsPlugin<Settings> {
     //--| Constructor |~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     public Plugin() {
         _inventory_MapData = new TimeCache<List<MapData>>(GetInventoryMaps, 500);
-        _stashTab_MapData = new TimeCache<List<MapData>>(GetStashItems, 500);
+        _stashTab_MapData = new TimeCache<List<MapData>>(() => [], 500);
         _otherShop_MapData = new TimeCache<List<MapData>>(GetOtherShopItems, 500);
         _myShop_MapData = new TimeCache<List<MapData>>(GetMyShopItems, 500);
 
+        if (!Drawers.Any(d => d.Name == "MapInfo Settings"))
+            Drawers.Add(new SettingsHolder { Name = "MapInfo Settings", ID = -1000000, Type = SettingsHolderTypes.Custom, DrawDelegate = DrawSettings });
     }
-    //--| Initialise |~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
     public override bool Initialise() {
         CanUseMultiThreading = true;
+        Settings.DXT ??= new DXTSettings();
+        Settings.DXT.DBug ??= new DBugSettings();
+
         Initialise_DXT();
 
 
@@ -216,15 +222,31 @@ public class Plugin : BaseSettingsPlugin<Settings> {
     }
     //--| Draw Settings |~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
     public override void DrawSettings() {
-        DXT.Button.Draw("ShowDBug", ref Settings.DXT.DBug.ShowToolbar, new DXT.Button.Options { Label = "DBug", Width = 100, Height = 22 });
+        if (Settings.DXT?.DBug != null)
+            DXT.Button.Draw("ShowDBug", ref Settings.DXT.DBug.ShowToolbar, new DXT.Button.Options { Label = "DBug", Width = 100, Height = 22 });
 
         ImGui.Separator();
 
         DXT.Checkbox.Draw($"Enable Map Quick Filter", ref Settings.MapQuickFilter);
+        DXT.Checkbox.Draw("OverlayOnTooltips", "Keep waystone overlays visible over item tooltips", ref Settings.OverlayOnTooltips);
+        ImGui.SameLine();
+        ImGui.Text("Show overlays over item tooltips");
 
         DXT.ColorSelect.Draw($"FilterMatch_Color", "Map Quick Filter Match Color", ref Settings.FilterMatch_Color);
         ImGui.SameLine();
         ImGui.Text($"Filter Match Color");
+
+        var accentPresets = new List<string> { "(Disabled)" };
+        accentPresets.AddRange(Settings.Presets.Select(p => p.Name));
+        int accentIndex = Settings.Presets.FindIndex(p => p.Name == Settings.AccentPresetName) + 1;
+        if (DXT.Select.Draw("AccentPreset", ref accentIndex, new DXT.Select.Options { Width = 170, Items = accentPresets }))
+            Settings.AccentPresetName = accentIndex == 0 ? "" : accentPresets[accentIndex];
+        ImGui.SameLine();
+        ImGui.Text("Accent preset (within active filter)");
+
+        DXT.ColorSelect.Draw("AccentFilterMatch_Color", "Accent Filter Match Color", ref Settings.AccentFilterMatch_Color);
+        ImGui.SameLine();
+        ImGui.Text("Accent Filter Match Color");
 
         DXT.Slider.Draw($"FilterMatch_Thickness", ref Settings.FilterMatch_Thickness, new DXT.Slider.Options { Width = 100, Min = 1, Max = 5 });
         ImGui.SameLine();
@@ -303,29 +325,45 @@ public class Plugin : BaseSettingsPlugin<Settings> {
         DBug.Render();
 
         var drawMapFilter = false;
+        var tooltipRect = Settings.OverlayOnTooltips ? null : GetVisibleTooltipRect();
 
         if (IsInventoryVisible) {
             drawMapFilter = true;
             foreach (var mapData in _inventory_MapData.Value) {
-                RenderMap(mapData);
+                RenderMap(mapData, tooltipRect);
             }
         }
         if (IsStashVisible) {
             drawMapFilter = true;
-            foreach (var mapData in _stashTab_MapData.Value) {
-                RenderMap(mapData);
+            var ui = GameController.IngameState.IngameUi;
+            var panel = ui.StashElement?.IsVisible == true ? ui.StashElement : ui.GuildStashElement;
+            var stash = panel?.VisibleStash;
+            if (panel is { Address: not 0 } && stash is { Address: not 0 }) {
+                var context = (panel.Address, panel.IndexVisibleStash, stash.Address,
+                    stash.IsNestedInventory ? stash.NestedVisibleInventoryIndex : null);
+                if (_stashContext != context) {
+                    _stashContext = context;
+                    _stashTab_MapData = new TimeCache<List<MapData>>(() => GetStashItems(stash), 500);
+                }
+                foreach (var mapData in _stashTab_MapData.Value) {
+                    RenderMap(mapData, tooltipRect);
+                }
+            }
+            else {
+                _stashContext = null;
             }
         }
+        else _stashContext = null;
         if (IsOtherShopVisible) {
             drawMapFilter = true;
             foreach (var mapData in _otherShop_MapData.Value) {
-                RenderMap(mapData);
+                RenderMap(mapData, tooltipRect);
             }
         }
         if (IsMyShopVisible) {
             drawMapFilter = true;
             foreach (var mapData in _myShop_MapData.Value) {
-                RenderMap(mapData);
+                RenderMap(mapData, tooltipRect);
             }
         }
         if (Settings.MapQuickFilter && drawMapFilter) RenderMapFilterWindow();
@@ -336,8 +374,131 @@ public class Plugin : BaseSettingsPlugin<Settings> {
         if (value >= goodThreshold) return Settings.ValueGoodText_Color;
         return Settings.ValueText_Color;
     }
-    public void RenderMap(MapData mapData) {
-        if (IntersectsTooltip(mapData.ClientRectangle)) return;
+    private SColor? GetFilterMatchColor(MapData mapData, out bool accent) {
+        accent = false;
+        if (!Settings.MapQuickFilter) return null;
+        var strategy = Settings.Strategies.FirstOrDefault(s => s.Name == Settings.SelectedStrategyName);
+        if (strategy != null) {
+            accent = MapFilterMatch(mapData, strategy.Great);
+            if (!accent && !MapFilterMatch(mapData, strategy.Good)) return null;
+            return accent ? Settings.AccentFilterMatch_Color : Settings.FilterMatch_Color;
+        }
+        if (!MapFilterMatch(mapData, Settings.ActivePreset)) return null;
+        var accentPreset = Settings.Presets.FirstOrDefault(p => p.Name == Settings.AccentPresetName);
+        accent = accentPreset != null && MapFilterMatch(mapData, accentPreset);
+        return accent
+            ? Settings.AccentFilterMatch_Color
+            : Settings.FilterMatch_Color;
+    }
+
+    private static EC2_RectangleF AccentFrameRect(EC2_RectangleF rect, int normalThickness, int accentThickness) {
+        float maxInset = Math.Max(0, Math.Min(rect.Right - rect.Left, rect.Bottom - rect.Top) / 4f);
+        float inset = Math.Min((normalThickness + accentThickness + 2) / 2f + 1, maxInset);
+        return new EC2_RectangleF { Left = rect.Left + inset, Top = rect.Top + inset, Right = rect.Right - inset, Bottom = rect.Bottom - inset };
+    }
+
+    public void RenderMap(MapData mapData) => RenderMap(mapData, Settings.OverlayOnTooltips ? null : GetVisibleTooltipRect());
+
+    private void RenderMap(MapData mapData, EC2_RectangleF? tooltipRect) {
+        float scale = GetMapTextScale(mapData);
+        using var textScale = scale < 1f ? Graphics.SetTextScale(scale) : null;
+        if (tooltipRect is not { } tooltip) {
+            DrawMap(mapData);
+            return;
+        }
+
+        var rect = mapData.ClientRectangle;
+        float textHeight = Graphics.MeasureText("X").Y;
+        float textWidth = new[] {
+            Graphics.MeasureText("PS").X + Graphics.MeasureText($"{mapData.PackSizePCT}").X,
+            Graphics.MeasureText("IR").X + Graphics.MeasureText($"{mapData.ItemRarityPCT}").X,
+            Graphics.MeasureText("MR").X + Graphics.MeasureText($"{mapData.MonsterRarityPCT}").X,
+            Graphics.MeasureText("ME").X + Graphics.MeasureText($"{mapData.MonsterEffectivenessPCT}").X,
+            Graphics.MeasureText("WC").X + Graphics.MeasureText($"{mapData.WaystoneDropChancePCT}").X
+        }.Max();
+        float countWidth = Graphics.MeasureText($"{mapData.NumImplicits}").X;
+        var bounds = new EC2_RectangleF {
+            Left = Math.Min(rect.Left, rect.Right - countWidth - 4) - 8,
+            Top = rect.Top - 8,
+            Right = Math.Max(rect.Right, rect.Left + 2 + textWidth) + 8,
+            Bottom = Math.Max(rect.Bottom, rect.Top + 5 * textHeight) + 8
+        };
+        if (!bounds.Intersects(tooltip)) {
+            DrawMap(mapData);
+            return;
+        }
+
+        foreach (var region in UncoveredRegions(bounds, tooltip)) {
+            using (Graphics.BeginRectClip(region, true)) {
+                DrawMap(mapData);
+            }
+        }
+    }
+
+    private float GetMapTextScale(MapData mapData) {
+        var rect = mapData.ClientRectangle;
+        if (rect.Width <= 0 || rect.Height <= 0) return 1f;
+
+        float maxWidth = 0;
+        float firstWidth = 0;
+        int lines = 0;
+        void AddStat(bool enabled, string label, int value) {
+            if (!enabled) return;
+            float width = Graphics.MeasureText(label).X + Graphics.MeasureText($"{value}").X;
+            if (lines == 0) firstWidth = width;
+            maxWidth = Math.Max(maxWidth, width);
+            lines++;
+        }
+
+        AddStat(Settings.PackSizePCT, "PS", mapData.PackSizePCT);
+        AddStat(Settings.ItemRarityPCT, "IR", mapData.ItemRarityPCT);
+        AddStat(Settings.MonsterRarityPCT, "MR", mapData.MonsterRarityPCT);
+        AddStat(Settings.MonsterEffectivenessPCT, "ME", mapData.MonsterEffectivenessPCT);
+        AddStat(Settings.WaystoneDropChancePCT, "WC", mapData.WaystoneDropChancePCT);
+
+        return FitMapTextScale(rect.Width, rect.Height, Graphics.MeasureText("X").Y, maxWidth,
+            firstWidth, Graphics.MeasureText($"{mapData.NumImplicits}").X, lines);
+    }
+
+    private static float FitMapTextScale(float width, float height, float fontHeight,
+        float maxStatWidth, float firstStatWidth, float countWidth, int lines) {
+        float scale = 1f;
+        if (lines > 0 && fontHeight > 0) {
+            float heightPerLine = (height - 2 + 3 * (lines - 1)) / lines;
+            scale = Math.Min(scale, heightPerLine / fontHeight);
+        }
+        if (maxStatWidth > 0) scale = Math.Min(scale, (width - 4) / maxStatWidth);
+        if (firstStatWidth + countWidth > 0)
+            scale = Math.Min(scale, (width - 8) / (firstStatWidth + countWidth));
+        return Math.Clamp(scale, 0.01f, 1f);
+    }
+
+    private static IEnumerable<EC2_RectangleF> UncoveredRegions(EC2_RectangleF bounds, EC2_RectangleF tooltip) {
+        float left = Math.Clamp(tooltip.Left, bounds.Left, bounds.Right);
+        float right = Math.Clamp(tooltip.Right, bounds.Left, bounds.Right);
+        float top = Math.Clamp(tooltip.Top, bounds.Top, bounds.Bottom);
+        float bottom = Math.Clamp(tooltip.Bottom, bounds.Top, bounds.Bottom);
+
+        if (top > bounds.Top) yield return new EC2_RectangleF { Left = bounds.Left, Top = bounds.Top, Right = bounds.Right, Bottom = top };
+        if (bottom < bounds.Bottom) yield return new EC2_RectangleF { Left = bounds.Left, Top = bottom, Right = bounds.Right, Bottom = bounds.Bottom };
+        if (left > bounds.Left && bottom > top) yield return new EC2_RectangleF { Left = bounds.Left, Top = top, Right = left, Bottom = bottom };
+        if (right < bounds.Right && bottom > top) yield return new EC2_RectangleF { Left = right, Top = top, Right = bounds.Right, Bottom = bottom };
+    }
+
+    private void DrawMap(MapData mapData) {
+        var filterColor = GetFilterMatchColor(mapData, out var accent);
+        if (filterColor.HasValue) {
+            if (accent) {
+                int thickness = Math.Clamp(Settings.FilterMatch_Thickness, 1, 2);
+                var frame = AccentFrameRect(mapData.ClientRectangle, Settings.FilterMatch_Thickness, thickness);
+                Graphics.DrawFrame(frame, filterColor.Value, Settings.FilterMatch_Rounding, thickness, 0);
+                var innerFrame = AccentFrameRect(frame, 0, thickness);
+                Graphics.DrawFrame(innerFrame, filterColor.Value, Settings.FilterMatch_Rounding, thickness, 0);
+            }
+            else {
+                Graphics.DrawFrame(mapData.ClientRectangle, filterColor.Value, Settings.FilterMatch_Rounding, Settings.FilterMatch_Thickness, 0);
+            }
+        }
 
         int startX = (int)mapData.ClientRectangle.Left + 2;
         int startY = (int)mapData.ClientRectangle.Top - 1;
@@ -358,7 +519,7 @@ public class Plugin : BaseSettingsPlugin<Settings> {
         if (Settings.PackSizePCT) {
             var packsize_ColoredText = new ColoredText(Graphics, new List<ColorSegment> {
                 new("PS", Settings.LabelText_Color),
-                new($"{mapData.PackSizePCT}", GetValueColor(mapData.PackSizePCT, Settings.GoodItemRarityPCT, Settings.VeryGoodItemRarityPCT)),
+                new($"{mapData.PackSizePCT}", GetValueColor(mapData.PackSizePCT, Settings.GoodPackSizePCT, Settings.VeryGoodPackSizePCT)),
             });
             packsize_ColoredText.Draw(new SVector2(startX, startY + (textHeight * lineCount)), coloredTextOptions);
             lineCount += 1;
@@ -398,10 +559,6 @@ public class Plugin : BaseSettingsPlugin<Settings> {
             });
             waystoneDropChance_ColoredText.Draw(new SVector2(startX, startY + (textHeight * lineCount)), coloredTextOptions);
         }
-        // Filter
-        if (Settings.MapQuickFilter && MapFilterMatch(mapData)) {
-            Graphics.DrawFrame(mapData.ClientRectangle, Settings.FilterMatch_Color, Settings.FilterMatch_Rounding, Settings.FilterMatch_Thickness, 0);
-        }
     }
 
     private bool DrawWeightedFilterOption(string name, ref bool enable, ref float value, string? tooltip = null) {
@@ -438,13 +595,14 @@ public class Plugin : BaseSettingsPlugin<Settings> {
             if (DXT.Button.Draw("##renamePresetOK", new DXT.Button.Options { Label = "OK", Width = 98 })) {
                 if (!string.IsNullOrWhiteSpace(_renameBuffer) &&
                     !Settings.Presets.Any(p => p.Name == _renameBuffer)) {
+                    if (Settings.AccentPresetName == Settings.ActivePreset.Name) Settings.AccentPresetName = _renameBuffer;
                     Settings.ActivePreset.Name = _renameBuffer;
                     Settings.ActivePresetName = _renameBuffer;
                     ImGui.CloseCurrentPopup();
                 }
             }
             ImGui.SameLine();
-            if (DXT.Button.Draw("##renamePresetOK", new DXT.Button.Options { Label = "Cancel", Width = 98 })) {
+            if (DXT.Button.Draw("##renamePresetCancel", new DXT.Button.Options { Label = "Cancel", Width = 98 })) {
                 ImGui.CloseCurrentPopup();
             }
 
@@ -453,6 +611,60 @@ public class Plugin : BaseSettingsPlugin<Settings> {
             DXT.PopupWindow.End();
         }
     }
+    private bool _editStrategy;
+    private bool _editGreat;
+    private string _confirmStrategyReset = "";
+
+    private static string DescribeFilter(MapFilterSettings filter) {
+        var parts = new List<string>();
+        if (filter.Tier) parts.Add($"tier > {filter.Tier_Value}");
+        if (filter.ModCount) parts.Add($"{filter.ModCount_Value}+ mods");
+        if (filter.Weight) {
+            parts.Add($"score >= {filter.Weight_Value}");
+        }
+        else {
+            var stats = new List<string>();
+            if (filter.PackSize) stats.Add($"PS {filter.PackSize_Value}+");
+            if (filter.ItemRarity) stats.Add($"IR {filter.ItemRarity_Value}+");
+            if (filter.MonsterRarity) stats.Add($"MR {filter.MonsterRarity_Value}+");
+            if (filter.MonsterEffectiveness) stats.Add($"ME {filter.MonsterEffectiveness_Value}+");
+            if (filter.WaystoneDropChance) stats.Add($"WC {filter.WaystoneDropChance_Value}+");
+            if (stats.Count > 0) {
+                var separator = filter.Count && filter.Count_Value == 1 ? " or " : ", ";
+                parts.Add(string.Join(separator, stats));
+                if (filter.Count && filter.Count_Value > 1) parts.Add($"at least {filter.Count_Value} stats");
+            }
+        }
+        return parts.Count == 0 ? "no criteria" : string.Join("; ", parts);
+    }
+
+    private void DrawFilterControls(MapFilterSettings activePresetSettings) {
+        DrawFilterOption("Map Tier", ref activePresetSettings.Tier, ref activePresetSettings.Tier_Value, 16, 1, ">%d", "Filter by map tier");
+        DrawFilterOption("Minimum Mods", ref activePresetSettings.ModCount, ref activePresetSettings.ModCount_Value, 8, "Minimum number of explicit modifiers");
+
+        ImGui.Separator();
+        if (DrawFilterOption("Count", ref activePresetSettings.Count, ref activePresetSettings.Count_Value, 5, "Filter by count of enabled filters"))
+            if (activePresetSettings.Count) activePresetSettings.Weight = false;
+        if (DrawFilterOption("Weight", ref activePresetSettings.Weight, ref activePresetSettings.Weight_Value, 1000, 1, null, "Filter by weight of enabled filters"))
+            if (activePresetSettings.Weight) activePresetSettings.Count = false;
+
+        ImGui.Separator();
+        if (activePresetSettings.Weight) {
+            DrawWeightedFilterOption("Pack Size", ref activePresetSettings.PackSize, ref activePresetSettings.PackSize_Weight);
+            DrawWeightedFilterOption("Item Rarity", ref activePresetSettings.ItemRarity, ref activePresetSettings.ItemRarity_Weight);
+            DrawWeightedFilterOption("Monster Rarity", ref activePresetSettings.MonsterRarity, ref activePresetSettings.MonsterRarity_Weight);
+            DrawWeightedFilterOption("Monster Effectiveness", ref activePresetSettings.MonsterEffectiveness, ref activePresetSettings.MonsterEffectiveness_Weight);
+            DrawWeightedFilterOption("Waystone Drop Chance", ref activePresetSettings.WaystoneDropChance, ref activePresetSettings.WaystoneDropChance_Weight);
+        }
+        else {
+            DrawFilterOption("Pack Size", ref activePresetSettings.PackSize, ref activePresetSettings.PackSize_Value);
+            DrawFilterOption("Item Rarity", ref activePresetSettings.ItemRarity, ref activePresetSettings.ItemRarity_Value);
+            DrawFilterOption("Monster Rarity", ref activePresetSettings.MonsterRarity, ref activePresetSettings.MonsterRarity_Value);
+            DrawFilterOption("Monster Effectiveness", ref activePresetSettings.MonsterEffectiveness, ref activePresetSettings.MonsterEffectiveness_Value);
+            DrawFilterOption("Waystone Drop Chance", ref activePresetSettings.WaystoneDropChance, ref activePresetSettings.WaystoneDropChance_Value);
+        }
+    }
+
     private float _filterWindowHeight = 100;
     public void RenderMapFilterWindow() {
         if (DXT.Window.Begin("MapQuickFilter", ref Settings.MapQuickFilter, new DXT.Window.Options { Title = "Map Filter", LockWidth = 311, LockHeight = _filterWindowHeight })) {
@@ -462,6 +674,61 @@ public class Plugin : BaseSettingsPlugin<Settings> {
             if (DXT.Panel.Begin("MapFilterContents", new DXT.Panel.Options { Width = -3})) {
                 ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new SVector2(3, 3));
 
+                for (int i = 0; i < Settings.Strategies.Count; i++) {
+                    var option = Settings.Strategies[i];
+                    bool selected = option.Name == Settings.SelectedStrategyName;
+                    if (DXT.Button.Draw($"strategy_{option.Name}", ref selected, new DXT.Button.Options {
+                        Label = option.Name, Width = 146, Tooltip = DXT.Tooltip.BasicOptions(option.Description)
+                    })) {
+                        Settings.SelectedStrategyName = option.Name;
+                    }
+                    if (i % 2 == 0 && i + 1 < Settings.Strategies.Count) ImGui.SameLine();
+                }
+                var strategy = Settings.Strategies.FirstOrDefault(s => s.Name == Settings.SelectedStrategyName);
+                bool customSelected = strategy == null;
+                if (DXT.Button.Draw("strategy_custom", ref customSelected, new DXT.Button.Options {
+                    Label = "Custom presets", Width = 146, Tooltip = DXT.Tooltip.BasicOptions("Use your existing custom presets")
+                })) {
+                    Settings.SelectedStrategyName = "";
+                    strategy = null;
+                }
+                if (strategy != null) {
+                    ImGui.SameLine();
+                    DXT.Button.Draw("strategy_edit", ref _editStrategy, new DXT.Button.Options { Label = "Edit criteria", Width = 146 });
+                    ImGui.PushStyleColor(ImGuiCol.Text, Settings.FilterMatch_Color.ToImguiVec4());
+                    ImGui.TextWrapped($"Good: {DescribeFilter(strategy.Good)}");
+                    ImGui.PopStyleColor();
+                    ImGui.PushStyleColor(ImGuiCol.Text, Settings.AccentFilterMatch_Color.ToImguiVec4());
+                    ImGui.TextWrapped($"Great: {DescribeFilter(strategy.Great)}");
+                    ImGui.PopStyleColor();
+                    if (_editStrategy) {
+                        bool editingGood = !_editGreat;
+                        if (DXT.Button.Draw("edit_good", ref editingGood, new DXT.Button.Options { Label = "Edit good", Width = 146 })) _editGreat = false;
+                        ImGui.SameLine();
+                        bool editingGreat = _editGreat;
+                        if (DXT.Button.Draw("edit_great", ref editingGreat, new DXT.Button.Options { Label = "Edit great", Width = 146 })) _editGreat = true;
+                        ImGui.TextWrapped("Tick stats to use them; adjust values with the sliders. Great takes priority.");
+                        ImGui.TextWrapped("Count = how many stat minimums must pass. Weight = sum of stats x weights.");
+                        DrawFilterControls(_editGreat ? strategy.Great : strategy.Good);
+                        if (_confirmStrategyReset == strategy.Name) {
+                            if (DXT.Button.Draw("confirm_strategy_reset", new DXT.Button.Options { Label = "Confirm reset", Width = 146 })) {
+                                var defaults = StrategyFilter.Defaults().First(s => s.Name == strategy.Name);
+                                strategy.Good = defaults.Good;
+                                strategy.Great = defaults.Great;
+                                _confirmStrategyReset = "";
+                            }
+                            ImGui.SameLine();
+                            if (DXT.Button.Draw("cancel_strategy_reset", new DXT.Button.Options { Label = "Cancel", Width = 146 })) _confirmStrategyReset = "";
+                        }
+                        else if (DXT.Button.Draw("reset_strategy", new DXT.Button.Options {
+                            Label = "Reset this strategy", Width = 146,
+                            Tooltip = DXT.Tooltip.BasicOptions("Restore both good and great criteria for this strategy")
+                        })) {
+                            _confirmStrategyReset = strategy.Name;
+                        }
+                    }
+                }
+                else {
                 if (!Settings.Presets.Any(p => p.Name == Settings.ActivePresetName)) Settings.ActivePresetName = Settings.Presets[0].Name;
                 int currentIndex = Settings.Presets.FindIndex(p => p.Name == Settings.ActivePresetName);
 
@@ -483,38 +750,13 @@ public class Plugin : BaseSettingsPlugin<Settings> {
                 ImGui.SameLine();
                 if (DXT.Button.Draw("Delete", new DXT.Button.Options { Label = "Del", Width = 40, Tooltip = DXT.Tooltip.BasicOptions("Delete the selected preset") })) {
                     if (Settings.Presets.Count > 1) {
+                        if (Settings.AccentPresetName == Settings.Presets[currentIndex].Name) Settings.AccentPresetName = "";
                         Settings.Presets.RemoveAt(currentIndex);
                         Settings.ActivePresetName = Settings.Presets[0].Name;
                     }
                 }
                 PresetRenamePopup();
-
-                var activePresetSettings = Settings.ActivePreset;
-
-                DrawFilterOption("Map Tier", ref activePresetSettings.Tier, ref activePresetSettings.Tier_Value, 16, 1, ">%d", "Filter by map tier");
-
-                ImGui.Separator();
-
-                if (DrawFilterOption("Count", ref activePresetSettings.Count, ref activePresetSettings.Count_Value, 5, "Filter by count of enabled filters"))
-                    if (activePresetSettings.Count) activePresetSettings.Weight = false;
-                if (DrawFilterOption("Weight", ref activePresetSettings.Weight, ref activePresetSettings.Weight_Value, 1000, 1, null, "Filter by weight of enabled filters"))
-                    if (activePresetSettings.Weight) activePresetSettings.Count = false;
-                
-                ImGui.Separator();
-                
-                if (activePresetSettings.Weight) {
-                    DrawWeightedFilterOption("Pack Size", ref activePresetSettings.PackSize, ref activePresetSettings.PackSize_Weight);
-                    DrawWeightedFilterOption("Item Rarity", ref activePresetSettings.ItemRarity, ref activePresetSettings.ItemRarity_Weight);
-                    DrawWeightedFilterOption("Monster Rarity", ref activePresetSettings.MonsterRarity, ref activePresetSettings.MonsterRarity_Weight);
-                    DrawWeightedFilterOption("Monster Effectiveness", ref activePresetSettings.MonsterEffectiveness, ref activePresetSettings.MonsterEffectiveness_Weight);
-                    DrawWeightedFilterOption("Waystone Drop Chance", ref activePresetSettings.WaystoneDropChance, ref activePresetSettings.WaystoneDropChance_Weight);
-                }
-                else {
-                    DrawFilterOption("Pack Size", ref activePresetSettings.PackSize, ref activePresetSettings.PackSize_Value);
-                    DrawFilterOption("Item Rarity", ref activePresetSettings.ItemRarity, ref activePresetSettings.ItemRarity_Value);
-                    DrawFilterOption("Monster Rarity", ref activePresetSettings.MonsterRarity, ref activePresetSettings.MonsterRarity_Value);
-                    DrawFilterOption("Monster Effectiveness", ref activePresetSettings.MonsterEffectiveness, ref activePresetSettings.MonsterEffectiveness_Value);
-                    DrawFilterOption("Waystone Drop Chance", ref activePresetSettings.WaystoneDropChance, ref activePresetSettings.WaystoneDropChance_Value);
+                DrawFilterControls(Settings.ActivePreset);
                 }
 
                 ImGui.PopStyleVar();
