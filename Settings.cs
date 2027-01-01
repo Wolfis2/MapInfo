@@ -134,6 +134,14 @@ public sealed class Settings : ISettings {
     public List<StrategyFilter> Strategies { get; set; } = StrategyFilter.Defaults();
     [IgnoreMenu]
     public string SelectedStrategyName { get; set; } = "";
+    [IgnoreMenu, JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
+    public List<TabletStrategy> TabletStrategies { get; set; } = TabletStrategy.Defaults();
+    [IgnoreMenu]
+    public string SelectedTabletStrategyName { get; set; } = "General";
+    [IgnoreMenu]
+    public bool TabletHighlights { get; set; } = true;
+    [IgnoreMenu]
+    public int TabletStrategyVersion { get; set; }
 
     public SColor BG_Color = SColor.FromArgb(200, 0, 0, 0);
     public SColor LabelText_Color = SColor.FromArgb(207, 216, 220);

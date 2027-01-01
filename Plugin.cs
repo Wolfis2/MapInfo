@@ -27,6 +27,8 @@ public class Plugin : BaseSettingsPlugin<Settings> {
     private (long Panel, int Tab, long Inventory, int? Page)? _stashContext;
     private readonly TimeCache<List<MapData>> _otherShop_MapData;
     private readonly TimeCache<List<MapData>> _myShop_MapData;
+    private TimeCache<List<TabletData>> _tabletData;
+    private (bool Inventory, bool Stash, bool OtherShop, bool MyShop, long Panel, int Tab, long InventoryAddress, int? Page)? _tabletContext;
     private bool IsStashVisible {
         get {
             var ui = GameController?.IngameState?.IngameUi;
@@ -118,6 +120,68 @@ public class Plugin : BaseSettingsPlugin<Settings> {
 
         return items;
     }
+
+    private List<TabletData> GetVisibleTablets() {
+        var tablets = new List<TabletData>();
+        var seen = new HashSet<long>();
+        void Add(Entity? entity, EC2_RectangleF rect) {
+            if (entity is not { Address: not 0, IsValid: true } ||
+                entity.Metadata?.Contains("TowerAugment", StringComparison.OrdinalIgnoreCase) != true ||
+                !entity.HasComponent<Mods>() || rect.Width <= 4 || rect.Height <= 4 || !seen.Add(entity.Address)) return;
+            tablets.Add(new TabletData(entity, rect));
+        }
+        void AddInventory(Inventory? inventory) {
+            if (inventory?.VisibleInventoryItems is not { } items) return;
+            foreach (var item in items)
+                if (item is { Address: not 0 }) Add(item.Item, item.GetClientRect());
+        }
+
+        var ui = GameController?.IngameState?.IngameUi;
+        if (IsInventoryVisible) {
+            var slots = GameController?.IngameState?.Data?.ServerData?.PlayerInventories;
+            if (slots is { Count: > 0 } && slots[0].Inventory?.InventorySlotItems is { } items)
+                foreach (var item in items)
+                    if (item is { Address: not 0 }) Add(item.Item, item.GetClientRect());
+        }
+        if (IsStashVisible) {
+            var panel = ui?.StashElement?.IsVisible == true ? ui.StashElement : ui?.GuildStashElement;
+            var inventory = panel?.VisibleStash;
+            bool usedSpecialSlots = false;
+            bool fragmentTab = panel?.TabListButtons is { } tabs &&
+                panel.IndexVisibleStash >= 0 && panel.IndexVisibleStash < tabs.Count &&
+                HasFragmentTabIcon(tabs[panel.IndexVisibleStash], 4);
+            if (fragmentTab || inventory?.InvType is InventoryType.FragmentStash or InventoryType.InvalidInventory) {
+                var root = panel?.StashInventoryPanel;
+                foreach (var index in new[] { panel?.IndexVisibleStash ?? -1, 0, 0, 0, 1, 0, 0, 0 }) {
+                    if (root?.Children is not { } children || index < 0 || index >= children.Count) {
+                        root = null;
+                        break;
+                    }
+                    root = children[index];
+                }
+                if (root is { IsVisible: true, Children: { } slots }) {
+                    usedSpecialSlots = true;
+                    foreach (var slot in slots)
+                        if (slot is { IsVisibleLocal: true }) Add(slot.Entity, slot.GetClientRectCache);
+                }
+            }
+            if (!usedSpecialSlots && inventory?.IsNestedInventory == true && inventory.NestedVisibleInventoryIndex is int page &&
+                inventory.SubInventories is { } subs && page >= 0 && page < subs.Count &&
+                subs[page] is { IsVisible: true } sub && sub.Address != inventory.Address)
+                AddInventory(sub);
+            else if (!usedSpecialSlots) AddInventory(inventory);
+        }
+        if (IsOtherShopVisible) AddInventory(ui?.PurchaseWindowHideout?.TabContainer?.VisibleStash);
+        if (IsMyShopVisible) AddInventory(ui?.OfflineMerchantPanel?.VisibleStash);
+        return tablets;
+    }
+
+    private static bool HasFragmentTabIcon(ExileCore2.PoEMemory.Element? element, int depth) {
+        if (element == null) return false;
+        if (element.TextureName?.EndsWith("FragmentTabIcon.dds", StringComparison.OrdinalIgnoreCase) == true) return true;
+        return depth > 0 && element.Children is { } children &&
+            children.Any(child => HasFragmentTabIcon(child, depth - 1));
+    }
     private ExileCore2.PoEMemory.Element? _tooltipShownWhileAltHeld;
     private EC2_RectangleF? GetVisibleTooltipRect() {
         var state = GameController?.IngameState;
@@ -185,6 +249,7 @@ public class Plugin : BaseSettingsPlugin<Settings> {
         _stashTab_MapData = new TimeCache<List<MapData>>(() => [], 500);
         _otherShop_MapData = new TimeCache<List<MapData>>(GetOtherShopItems, 500);
         _myShop_MapData = new TimeCache<List<MapData>>(GetMyShopItems, 500);
+        _tabletData = new TimeCache<List<TabletData>>(GetVisibleTablets, 500);
 
         if (!Drawers.Any(d => d.Name == "MapInfo Settings"))
             Drawers.Add(new SettingsHolder { Name = "MapInfo Settings", ID = -1000000, Type = SettingsHolderTypes.Custom, DrawDelegate = DrawSettings });
@@ -194,6 +259,11 @@ public class Plugin : BaseSettingsPlugin<Settings> {
         CanUseMultiThreading = true;
         Settings.DXT ??= new DXTSettings();
         Settings.DXT.DBug ??= new DBugSettings();
+        if (Settings.TabletStrategyVersion < 1) {
+            TabletScoring.UpgradeGrandExpedition(Settings.TabletStrategies);
+            Settings.TabletStrategyVersion = 1;
+        }
+        TabletScoring.AddNewUniqueRules(Settings.TabletStrategies);
 
         Initialise_DXT();
 
@@ -228,6 +298,9 @@ public class Plugin : BaseSettingsPlugin<Settings> {
         ImGui.Separator();
 
         DXT.Checkbox.Draw($"Enable Map Quick Filter", ref Settings.MapQuickFilter);
+        var tabletHighlights = Settings.TabletHighlights;
+        if (DXT.Checkbox.Draw("TabletHighlights", "Enable tablet highlights", ref tabletHighlights))
+            Settings.TabletHighlights = tabletHighlights;
         DXT.Checkbox.Draw("OverlayOnTooltips", "Keep waystone overlays visible over item tooltips", ref Settings.OverlayOnTooltips);
         ImGui.SameLine();
         ImGui.Text("Show overlays over item tooltips");
@@ -366,6 +439,20 @@ public class Plugin : BaseSettingsPlugin<Settings> {
                 RenderMap(mapData, tooltipRect);
             }
         }
+        var visiblePanel = GameController?.IngameState?.IngameUi?.StashElement?.IsVisible == true
+            ? GameController.IngameState.IngameUi.StashElement
+            : GameController?.IngameState?.IngameUi?.GuildStashElement?.IsVisible == true
+                ? GameController.IngameState.IngameUi.GuildStashElement : null;
+        var visibleInventory = visiblePanel?.VisibleStash;
+        var tabletContext = (IsInventoryVisible, IsStashVisible, IsOtherShopVisible, IsMyShopVisible,
+            visiblePanel?.Address ?? 0, visiblePanel?.IndexVisibleStash ?? -1, visibleInventory?.Address ?? 0,
+            visibleInventory?.IsNestedInventory == true ? visibleInventory.NestedVisibleInventoryIndex : null);
+        if (_tabletContext != tabletContext) {
+            _tabletContext = tabletContext;
+            _tabletData = new TimeCache<List<TabletData>>(GetVisibleTablets, 500);
+        }
+        if (Settings.MapQuickFilter && Settings.TabletHighlights && drawMapFilter)
+            foreach (var tablet in _tabletData.Value) RenderTablet(tablet, tooltipRect);
         if (Settings.MapQuickFilter && drawMapFilter) RenderMapFilterWindow();
     }
 
@@ -395,6 +482,32 @@ public class Plugin : BaseSettingsPlugin<Settings> {
         float maxInset = Math.Max(0, Math.Min(rect.Right - rect.Left, rect.Bottom - rect.Top) / 4f);
         float inset = Math.Min((normalThickness + accentThickness + 2) / 2f + 1, maxInset);
         return new EC2_RectangleF { Left = rect.Left + inset, Top = rect.Top + inset, Right = rect.Right - inset, Bottom = rect.Bottom - inset };
+    }
+
+    private void DrawHighlight(EC2_RectangleF rect, SColor color, bool accent) {
+        if (accent) {
+            int thickness = Math.Clamp(Settings.FilterMatch_Thickness, 1, 2);
+            var frame = AccentFrameRect(rect, Settings.FilterMatch_Thickness, thickness);
+            Graphics.DrawFrame(frame, color, Settings.FilterMatch_Rounding, thickness, 0);
+            Graphics.DrawFrame(AccentFrameRect(frame, 0, thickness), color, Settings.FilterMatch_Rounding, thickness, 0);
+        }
+        else Graphics.DrawFrame(rect, color, Settings.FilterMatch_Rounding, Settings.FilterMatch_Thickness, 0);
+    }
+
+    private void RenderTablet(TabletData tablet, EC2_RectangleF? tooltipRect) {
+        var strategy = Settings.TabletStrategies.FirstOrDefault(s => s.Name == Settings.SelectedTabletStrategyName);
+        if (!tablet.Identified || strategy == null) return;
+        int score = TabletScoring.Score(strategy, tablet.Mods);
+        bool great = TabletScoring.IsGreat(strategy, tablet.Mods, score);
+        if (!great && score < Math.Max(1, strategy.GoodScore)) return;
+        var color = great ? Settings.AccentFilterMatch_Color : Settings.FilterMatch_Color;
+        var rect = tablet.Rectangle;
+        if (tooltipRect is not { } tooltip || !rect.Intersects(tooltip)) {
+            DrawHighlight(rect, color, great);
+            return;
+        }
+        foreach (var region in UncoveredRegions(rect, tooltip))
+            using (Graphics.BeginRectClip(region, true)) DrawHighlight(rect, color, great);
     }
 
     public void RenderMap(MapData mapData) => RenderMap(mapData, Settings.OverlayOnTooltips ? null : GetVisibleTooltipRect());
@@ -487,18 +600,7 @@ public class Plugin : BaseSettingsPlugin<Settings> {
 
     private void DrawMap(MapData mapData) {
         var filterColor = GetFilterMatchColor(mapData, out var accent);
-        if (filterColor.HasValue) {
-            if (accent) {
-                int thickness = Math.Clamp(Settings.FilterMatch_Thickness, 1, 2);
-                var frame = AccentFrameRect(mapData.ClientRectangle, Settings.FilterMatch_Thickness, thickness);
-                Graphics.DrawFrame(frame, filterColor.Value, Settings.FilterMatch_Rounding, thickness, 0);
-                var innerFrame = AccentFrameRect(frame, 0, thickness);
-                Graphics.DrawFrame(innerFrame, filterColor.Value, Settings.FilterMatch_Rounding, thickness, 0);
-            }
-            else {
-                Graphics.DrawFrame(mapData.ClientRectangle, filterColor.Value, Settings.FilterMatch_Rounding, Settings.FilterMatch_Thickness, 0);
-            }
-        }
+        if (filterColor.HasValue) DrawHighlight(mapData.ClientRectangle, filterColor.Value, accent);
 
         int startX = (int)mapData.ClientRectangle.Left + 2;
         int startY = (int)mapData.ClientRectangle.Top - 1;
@@ -614,6 +716,81 @@ public class Plugin : BaseSettingsPlugin<Settings> {
     private bool _editStrategy;
     private bool _editGreat;
     private string _confirmStrategyReset = "";
+    private bool _showTabletPresets;
+    private bool _editTabletStrategy;
+    private string _confirmTabletReset = "";
+
+    private void DrawTabletPresets() {
+        for (int i = 0; i < Settings.TabletStrategies.Count; i++) {
+            var option = Settings.TabletStrategies[i];
+            bool selected = option.Name == Settings.SelectedTabletStrategyName;
+            if (DXT.Button.Draw($"tablet_strategy_{option.Name}", ref selected, new DXT.Button.Options {
+                Label = option.Name, Width = 146, Tooltip = DXT.Tooltip.BasicOptions(option.Description)
+            })) Settings.SelectedTabletStrategyName = option.Name;
+            if (i % 2 == 0 && i + 1 < Settings.TabletStrategies.Count) ImGui.SameLine();
+        }
+        var strategy = Settings.TabletStrategies.FirstOrDefault(s => s.Name == Settings.SelectedTabletStrategyName);
+        if (strategy == null) {
+            ImGui.TextWrapped("Select a tablet strategy above.");
+            return;
+        }
+        bool enabled = Settings.TabletHighlights;
+        if (DXT.Button.Draw("tablet_highlights_window", ref enabled, new DXT.Button.Options {
+            Label = enabled ? "Highlights on" : "Highlights off", Width = 146,
+            Tooltip = DXT.Tooltip.BasicOptions("Toggle tablet highlights without changing map highlights")
+        })) Settings.TabletHighlights = enabled;
+        ImGui.SameLine();
+        DXT.Button.Draw("tablet_edit", ref _editTabletStrategy, new DXT.Button.Options { Label = "Edit criteria", Width = 146 });
+        ImGui.PushStyleColor(ImGuiCol.Text, Settings.FilterMatch_Color.ToImguiVec4());
+        ImGui.Text($"Good: {strategy.GoodScore}+ points");
+        ImGui.PopStyleColor();
+        ImGui.PushStyleColor(ImGuiCol.Text, Settings.AccentFilterMatch_Color.ToImguiVec4());
+        ImGui.TextWrapped(strategy.GreatRequiresGrandExpeditionRolls
+            ? $"Great: {strategy.GreatScore}+ points, +map mod and 2 rewards"
+            : $"Great: {strategy.GreatScore}+ points");
+        ImGui.PopStyleColor();
+        if (!_editTabletStrategy) return;
+
+        ImGui.TextWrapped("Each matching modifier earns points. Set points to 0 to ignore it. Minimum is the rolled value.");
+        if (strategy.Name == "Expedition") {
+            DXT.Checkbox.Draw("tablet_expedition_require_map_mod", "Require +map mod and two rewards for great", ref strategy.GreatRequiresGrandExpeditionRolls);
+            ImGui.SameLine();
+            ImGui.Text("Require +map & 2 rewards");
+        }
+        DXT.Slider.Draw("tablet_good_score", ref strategy.GoodScore, new DXT.Slider.Options { Width = 100, Min = 1, Max = 30 });
+        ImGui.SameLine(); ImGui.Text("Good points");
+        DXT.Slider.Draw("tablet_great_score", ref strategy.GreatScore, new DXT.Slider.Options { Width = 100, Min = 1, Max = 30 });
+        ImGui.SameLine(); ImGui.Text("Great points");
+        if (ImGui.BeginChild("tablet_rule_list", new SVector2(0, 240), ImGuiChildFlags.None)) {
+            for (int i = 0; i < strategy.Rules.Count; i++) {
+                var rule = strategy.Rules[i];
+                ImGui.TextUnformatted(rule.Name);
+                if (!rule.Mod.StartsWith("Unique:", StringComparison.Ordinal)) {
+                    DXT.Slider.Draw($"tablet_min_{i}", ref rule.Minimum, new DXT.Slider.Options {
+                        Width = 100, Min = 1, Max = 100, Tooltip = DXT.Tooltip.BasicOptions("Minimum rolled value")
+                    });
+                    ImGui.SameLine(); ImGui.Text("Min");
+                    ImGui.SameLine();
+                }
+                DXT.Slider.Draw($"tablet_points_{i}", ref rule.Points, new DXT.Slider.Options {
+                    Width = 100, Min = 0, Max = 10, Tooltip = DXT.Tooltip.BasicOptions("Points awarded; 0 disables this modifier")
+                });
+                ImGui.SameLine(); ImGui.Text("Pts");
+            }
+        }
+        ImGui.EndChild();
+        if (_confirmTabletReset == strategy.Name) {
+            if (DXT.Button.Draw("tablet_confirm_reset", new DXT.Button.Options { Label = "Confirm reset", Width = 146 })) {
+                var index = Settings.TabletStrategies.IndexOf(strategy);
+                Settings.TabletStrategies[index] = TabletStrategy.Defaults().First(s => s.Name == strategy.Name);
+                _confirmTabletReset = "";
+            }
+            ImGui.SameLine();
+            if (DXT.Button.Draw("tablet_cancel_reset", new DXT.Button.Options { Label = "Cancel", Width = 146 })) _confirmTabletReset = "";
+        }
+        else if (DXT.Button.Draw("tablet_reset", new DXT.Button.Options { Label = "Reset this strategy" }))
+            _confirmTabletReset = strategy.Name;
+    }
 
     private static string DescribeFilter(MapFilterSettings filter) {
         var parts = new List<string>();
@@ -667,13 +844,24 @@ public class Plugin : BaseSettingsPlugin<Settings> {
 
     private float _filterWindowHeight = 100;
     public void RenderMapFilterWindow() {
-        if (DXT.Window.Begin("MapQuickFilter", ref Settings.MapQuickFilter, new DXT.Window.Options { Title = "Map Filter", LockWidth = 311, LockHeight = _filterWindowHeight })) {
+        if (DXT.Window.Begin("MapQuickFilter", ref Settings.MapQuickFilter, new DXT.Window.Options { Title = "Map & Tablet Filter", LockWidth = 311, LockHeight = _filterWindowHeight })) {
             var startingPos = ImGui.GetCursorScreenPos();
             ImGui.Indent(3);
 
             if (DXT.Panel.Begin("MapFilterContents", new DXT.Panel.Options { Width = -3})) {
                 ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new SVector2(3, 3));
 
+                bool mapsSelected = !_showTabletPresets;
+                if (DXT.Button.Draw("show_map_presets", ref mapsSelected, new DXT.Button.Options { Label = "Map presets", Width = 146 })) _showTabletPresets = false;
+                ImGui.SameLine();
+                bool tabletsSelected = _showTabletPresets;
+                if (DXT.Button.Draw("show_tablet_presets", ref tabletsSelected, new DXT.Button.Options { Label = "Tablet presets", Width = 146 })) _showTabletPresets = true;
+                ImGui.TextWrapped(_showTabletPresets
+                    ? $"Active map preset: {(string.IsNullOrEmpty(Settings.SelectedStrategyName) ? Settings.ActivePresetName : Settings.SelectedStrategyName)}"
+                    : $"Active tablet preset: {(Settings.TabletHighlights ? Settings.SelectedTabletStrategyName : "Off")}");
+                ImGui.Separator();
+                if (_showTabletPresets) DrawTabletPresets();
+                else {
                 for (int i = 0; i < Settings.Strategies.Count; i++) {
                     var option = Settings.Strategies[i];
                     bool selected = option.Name == Settings.SelectedStrategyName;
@@ -721,7 +909,7 @@ public class Plugin : BaseSettingsPlugin<Settings> {
                             if (DXT.Button.Draw("cancel_strategy_reset", new DXT.Button.Options { Label = "Cancel", Width = 146 })) _confirmStrategyReset = "";
                         }
                         else if (DXT.Button.Draw("reset_strategy", new DXT.Button.Options {
-                            Label = "Reset this strategy", Width = 146,
+                            Label = "Reset this strategy",
                             Tooltip = DXT.Tooltip.BasicOptions("Restore both good and great criteria for this strategy")
                         })) {
                             _confirmStrategyReset = strategy.Name;
@@ -757,6 +945,7 @@ public class Plugin : BaseSettingsPlugin<Settings> {
                 }
                 PresetRenamePopup();
                 DrawFilterControls(Settings.ActivePreset);
+                }
                 }
 
                 ImGui.PopStyleVar();

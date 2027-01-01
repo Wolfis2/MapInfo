@@ -40,3 +40,74 @@ The Expedition monster target is deliberately demanding; the guide also
 describes a cheaper six-mod version. Breach, Abyss and Delirium targets are
 likewise tied to specific setups. The plugin does not test whether their other
 requirements are met. Hover a strategy button for a short description.
+
+## Tablet strategies
+
+Use **Tablet presets** at the top of the filter window; **Map presets** returns
+to the independent waystone settings. Both selections remain active at the
+same time. Tablet highlights use the same green and purple borders as maps.
+They can be disabled separately. If another tablet-highlighting plugin is
+enabled, its borders may overlap these.
+
+The eight tablet categories match the map categories, but their settings and
+scores are independent. Identified tablets earn points for each matching
+explicit modifier or recognized unique tablet. Green starts at 2 points and
+purple at 3 for most strategies; purple wins.
+Use **Edit tablet criteria** to change score cutoffs, minimum rolls and points
+per modifier. Set a modifier's points to zero to ignore it. Some modifiers have
+an additional high-roll bonus, so both entries may score. Reset restores the
+selected tablet strategy without changing the map strategy.
+
+Generic modifiers are considered on *every* tablet type, including Irradiated:
+an additional map modifier scores 2, while a Rogue Exile, item rarity, monster
+effectiveness, rare monsters or monster rarity can add 1 each. For example,
+an Irradiated tablet with an extra map modifier and a qualifying rarity roll
+is purple. Mechanic-specific bonuses add points only when present; a preset
+does not require a particular tablet type. This lets users combine different
+tablets rather than assuming a fixed mix. Unidentified tablets and unlisted
+unique effects are not rated.
+
+For General, item rarity alone is one point, not enough for green. For
+example, item rarity paired only with increased Essence chance is not
+highlighted: Essence chance is situational and increases the existing chance
+rather than guaranteeing an Essence. See the
+[1.0 tablet modifier guide](https://ninthskygames.com/en/poe2/guides/poe2-tablet-guide).
+
+The Expedition preset focuses on the Grand Expedition setup: three Irradiated
+tablets. Purple requires at least 4 points, an additional map modifier and two
+qualifying bonuses among monster effectiveness, rare monsters, monster rarity
+and item rarity. Two of those bonuses without the extra map modifier are green
+as a cheaper option. Turn off the extra purple requirement in **Edit criteria**
+if using a different Expedition setup, such as Expedition-specific tablets.
+
+Recognized uniques include Freedom of Faith (purple for Ritual), Unforeseen
+Consequences (purple for Abyss), Wraeclast Besieged (green for Breach, purple
+with five additional rare Breach monsters), and Clear Skies (green for
+Delirium). Their points can be adjusted in the corresponding preset. Unique
+tablet bonuses depend on the activity and may carry downsides or limited uses.
+
+These are adjustable sorting heuristics, not prices or promises of profit:
+
+| Tablet strategy | Notable extra modifiers |
+| --- | --- |
+| General | Pack size, plus the generic modifiers above |
+| Breach | Two extra rare Breach monsters; Hiveblood and Wombgifts |
+| Expedition | Additional Verisium remnants and Runic modifiers |
+| Abyss | Abyssal Depths and effectiveness per closed pit |
+| Delirium | Simulacrum splinters, Fracturing Mirrors, bosses and shards |
+| Ritual | Additional rerolls, Omens and tribute bonuses |
+| Chests | Rare chests, Strongboxes and Expedition Strongboxes |
+| Sustain | Waystone quantity; useful for the separate tablet-farming strategy |
+
+Sources: [Maxroll's 1.0 tablet farming and crafting guide](https://maxroll.gg/poe2/currency/tablet-farming-strategy),
+[Breach rare-monster farming](https://maxroll.gg/poe2/currency/breach-rare-monster-farming-strategy),
+[Abyss currency farming](https://maxroll.gg/poe2/currency/200-delirium-abyss-farming-strategy)
+and [Exiles Base's tablet-farming guide](https://exilesbase.com/blog/poe2-tablet-farm-1-0),
+[Grand Expedition setup](https://exilesbase.com/blog/poe2-expedition-farm-1-0),
+and [Ritual tablet setups](https://conquestcapped.com/guides/path-of-exile-2/ritual-farming/).
+The guides describe different setups: for example, the tablet-drop strategy
+uses three Irradiated tablets with waystone quantity and monster effectiveness,
+whereas the Breach strategy uses specific Breach tablets. Waystone quantity is
+included in Sustain because that guide reports it scales tablet drops; it is
+not weighted for general loot. A highlighted tablet is not necessarily right
+for the rest of a build, Atlas, budget, or tablet combination.
